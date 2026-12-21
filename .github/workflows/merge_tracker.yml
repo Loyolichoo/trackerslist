@@ -1,53 +1,143 @@
-# This is a basic workflow to help you get started with Actions
+# Merge public tracker lists.
+# - Removes entries listed in blacklist.txt from trackers_all.txt and from the merged lists.
+# - Merges the ngosang trackers_all.txt with XIU2/TrackersListCollection all.txt.
 
 name: CI
 
-# Controls when the workflow will run
 on:
-  # Triggers the workflow on push or pull request events but only for the "master" branch
+  # Triggers the workflow on push events for the "master" branch
   push:
     branches: [ "master" ]
 
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
 
-# A workflow run is made up of one or more jobs that can run sequentially or in parallel
+permissions:
+  contents: write
+
 jobs:
-  # This workflow contains a single job called "build"
   build:
-    # The type of runner that the job will run on
     runs-on: ubuntu-latest
 
-    # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
-      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
 
-      # Runs a single command using the runners shell
-      - name: Run a one-line script
-        run: echo Hello, world!
-
-      # Runs a set of commands using the runners shell
-      - name: Run a multi-line script
+      - name: Merge trackers and remove blacklist
+        shell: bash
         run: |
-          rm -f all.txt
-          wget https://raw.githubusercontent.com/XIU2/TrackersListCollection/master/all.txt
-          cat ./trackers_all.txt > temp_all.txt
-          echo "trackers_all:" && head -n 30 ./trackers_all.txt
-          echo "" >> temp_all.txt
-          cat ./all.txt >> temp_all.txt
-          echo "all:" && head -n 30 ./all.txt
-          echo "" >> temp_all.txt
-          echo "temp_all:" && head -n 30 temp_all.txt
-          sort temp_all.txt | grep  "//" | uniq  > merge_all_crowded.txt
-          sed 's/$/\n/g' merge_all_crowded.txt > merge_all.txt
-          TRACKER_COUNT=`grep "//" merge_all.txt | wc -l`
-          echo "共有tracker $TRACKER_COUNT 条!" >> $GITHUB_STEP_SUMMARY
+          set -euo pipefail
+
+          rm -f xiu2_all.txt
+          wget -q https://raw.githubusercontent.com/XIU2/TrackersListCollection/master/all.txt -O xiu2_all.txt
+
+          python3 - <<'PY'
+          import os
+          from urllib.parse import urlsplit
+
+          BLACKLIST_FILE = "blacklist.txt"
+          TRACKERS_ALL_FILE = "trackers_all.txt"
+          XIU2_FILE = "xiu2_all.txt"
+          MERGE_CROWDED_FILE = "merge_all_crowded.txt"
+          MERGE_FILE = "merge_all.txt"
+
+
+          def url_key(url):
+              """Return a comparable key: scheme, host, port, path, query.
+
+              Host and scheme are case-insensitive and default ports (http:80,
+              https:443) are treated as absent, so
+              http://example.com/announce and http://example.com:80/announce
+              are considered the same tracker.
+              """
+              parts = urlsplit(url.strip())
+              scheme = parts.scheme.lower()
+              host = (parts.hostname or "").lower()
+              port = parts.port
+              if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+                  port = None
+              return (scheme, host, port, parts.path, parts.query)
+
+
+          def read_blacklist(path):
+              entries = {}
+              with open(path, encoding="utf-8") as fh:
+                  for raw in fh:
+                      # Drop the "# reason" comment and surrounding whitespace.
+                      line = raw.split("#", 1)[0].strip()
+                      if not line or "//" not in line:
+                          continue
+                      try:
+                          entries[url_key(line)] = raw.strip()
+                      except ValueError:
+                          continue
+              return entries
+
+
+          def read_trackers(path):
+              with open(path, encoding="utf-8") as fh:
+                  return [ln.strip() for ln in fh if ln.strip() and "//" in ln]
+
+
+          blacklist = read_blacklist(BLACKLIST_FILE)
+
+
+          def remove_blacklisted(trackers, label):
+              kept, removed = [], []
+              for url in trackers:
+                  try:
+                      blocked = url_key(url) in blacklist
+                  except ValueError:
+                      blocked = False
+                  if blocked:
+                      removed.append(url)
+                  else:
+                      kept.append(url)
+              print(f"{label}: {len(trackers)} -> {len(kept)} (removed {len(removed)})")
+              for url in removed:
+                  print(f"  removed: {url}")
+              return kept, removed
+
+
+          # 1) Remove blacklisted entries from trackers_all.txt (rewrite only if needed).
+          trackers_all, removed_repo = remove_blacklisted(read_trackers(TRACKERS_ALL_FILE), TRACKERS_ALL_FILE)
+          if removed_repo:
+              with open(TRACKERS_ALL_FILE, "w", encoding="utf-8", newline="\n") as fh:
+                  fh.write("\n\n".join(trackers_all) + "\n\n")
+
+          # 2) Remove blacklisted entries from the XIU2 list before merging.
+          xiu2, removed_xiu2 = remove_blacklisted(read_trackers(XIU2_FILE), XIU2_FILE)
+
+          # 3) Merge, de-duplicate and sort.
+          merged = sorted(set(trackers_all) | set(xiu2))
+          with open(MERGE_CROWDED_FILE, "w", encoding="utf-8", newline="\n") as fh:
+              fh.write("\n".join(merged) + ("\n" if merged else ""))
+          with open(MERGE_FILE, "w", encoding="utf-8", newline="\n") as fh:
+              fh.write("\n\n".join(merged) + ("\n\n" if merged else ""))
+
+          # 4) Report result and removed entries to the Actions summary.
+          removed_total = len(removed_repo) + len(removed_xiu2)
+          print(f"total trackers: {len(merged)}; blacklisted removed: {removed_total}")
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(f"共有tracker {len(merged)} 条!\n")
+                  fh.write(f"blacklist 移除 {removed_total} 条 (trackers_all.txt {len(removed_repo)} 条, XIU2 all.txt {len(removed_xiu2)} 条)\n")
+                  for url in removed_repo + removed_xiu2:
+                      fh.write(f"- {url}\n")
+          PY
+
+          TRACKER_COUNT=$(wc -l < merge_all_crowded.txt | tr -d ' ')
+          echo "TRACKER_COUNT=$TRACKER_COUNT"
+
           git status
-          git add merge_all_crowded.txt merge_all.txt 
+          git add trackers_all.txt merge_all_crowded.txt merge_all.txt
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
           git config --local user.email "Loyolichoo@example.com"
           git config --local user.name "Github Actions"
-          git commit -m "Auto update by Gayhub Actions for $TRACKER_COUNT items"
+          git commit -m "Auto update by Gayhub Actions for ${TRACKER_COUNT} items"
           echo "git add finish..."
           git status
           git push -v
